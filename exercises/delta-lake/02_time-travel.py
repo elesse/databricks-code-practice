@@ -87,6 +87,10 @@
     .saveAsTable(f"{CATALOG}.{SCHEMA}.tt_ex1_result")
 )
 
+#spark.sql(f"""
+#    CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex1_result
+#    AS SELECT * FROM {CATALOG}.{SCHEMA}.tt_ex1_orders VERSION AS OF 0
+#""")
 
 # COMMAND ----------
 
@@ -123,11 +127,31 @@ print("Exercise 1 passed!")
 
 # COMMAND ----------
 
+# DBTITLE 1,Exercise 2: Query by Timestamp
 # EXERCISE_KEY: tt_ex2
 # TODO: Look up the UPDATE operation's timestamp via DESCRIBE HISTORY, then query with TIMESTAMP AS OF and save to tt_ex2_result
 
-spark.sql(f"DESCRIBE {CATALOG}.{SCHEMA}.tt_ex2_orders")
+ts = spark.sql(f"DESCRIBE HISTORY {CATALOG}.{SCHEMA}.tt_ex2_orders").filter("operation == 'UPDATE'").select("timestamp").first()[0]
 
+print(ts)
+
+(
+    spark.read
+    .option("timestampAsOf", str(ts))
+    .table(f"{CATALOG}.{SCHEMA}.tt_ex2_orders")
+    .write
+    .mode("overwrite")
+    .saveAsTable(f"{CATALOG}.{SCHEMA}.tt_ex2_result")
+)
+
+#_hist = spark.sql(f"DESCRIBE HISTORY {CATALOG}.{SCHEMA}.tt_ex2_orders")
+#_update_ts = str(_hist.filter("operation = 'UPDATE'").select("timestamp").collect()[0][0])
+#
+## Step 2: Query using TIMESTAMP AS OF
+#spark.sql(f"""
+#    CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex2_result
+#    AS SELECT * FROM {CATALOG}.{SCHEMA}.tt_ex2_orders TIMESTAMP AS OF '{_update_ts}'
+#""")
 
 # COMMAND ----------
 
@@ -166,12 +190,18 @@ print("Exercise 2 passed!")
 
 # COMMAND ----------
 
+# DBTITLE 1,Checkpoint 3: DESCRIBE HISTORY
 # EXERCISE_KEY: tt_ex3
 # TODO: Run DESCRIBE HISTORY on tt_ex3_orders, then fill in what you observe
+from pyspark.sql import functions as F
 
-total_versions = 0        # Replace: how many versions (rows) does the history show?
-latest_operation = ""     # Replace: the `operation` value of the highest version in DESCRIBE HISTORY
-num_dml_operations = 0    # Replace: how many history rows have an operation other than OPTIMIZE? (the CREATE TABLE AS SELECT row counts)
+total_versions = spark.sql(f"DESCRIBE HISTORY {CATALOG}.{SCHEMA}.tt_ex3_orders").count()        # Replace: how many versions (rows) does the history show?
+latest_operation = spark.sql(f"DESCRIBE HISTORY {CATALOG}.{SCHEMA}.tt_ex3_orders").filter(f"version = {total_versions - 1}").select("operation").first()[0]     # Replace: the `operation` value of the highest version in DESCRIBE HISTORY
+num_dml_operations = spark.sql(f"DESCRIBE HISTORY {CATALOG}.{SCHEMA}.tt_ex3_orders").filter("operation != 'OPTIMIZE'").agg(F.count("operation")).first()[0]    # Replace: how many history rows have an operation other than OPTIMIZE? (the CREATE TABLE AS SELECT row counts)
+
+#print({total_versions})
+#print(latest_operation)
+#print(num_dml_operations)
 
 spark.sql(f"""
     CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex3_history AS
@@ -179,6 +209,21 @@ spark.sql(f"""
            '{latest_operation}' AS latest_operation,
            CAST({num_dml_operations} AS INT) AS num_dml_operations
 """)
+
+#hist = spark.sql(f"DESCRIBE HISTORY {CATALOG}.{SCHEMA}.tt_ex3_orders")
+#hist.select("version", "operation").orderBy("version").show()
+#
+#total_versions = hist.count()
+#latest_operation = hist.orderBy(hist.version.desc()).select("operation").collect()[0][0]
+## Count every operation except OPTIMIZE (the CREATE TABLE AS SELECT row counts)
+#num_dml_operations = hist.filter("operation != 'OPTIMIZE'").count()
+#
+#spark.sql(f"""
+#    CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex3_history AS
+#    SELECT CAST({total_versions} AS INT) AS total_versions,
+#           '{latest_operation}' AS latest_operation,
+#           CAST({num_dml_operations} AS INT) AS num_dml_operations
+#""")
 
 # COMMAND ----------
 
@@ -218,8 +263,13 @@ print("Checkpoint 3 passed!")
 # EXERCISE_KEY: tt_ex4
 # TODO: Restore the table to version 0
 
-# Your code here
+spark.sql(f"""
+    RESTORE TABLE {CATALOG}.{SCHEMA}.tt_ex4_orders TO VERSION AS OF 0
+""")
 
+#spark.sql(f"""
+#    RESTORE TABLE {CATALOG}.{SCHEMA}.tt_ex4_orders TO VERSION AS OF 0
+#""")
 
 # COMMAND ----------
 
@@ -269,8 +319,43 @@ print("Exercise 4 passed!")
 # EXERCISE_KEY: tt_ex5
 # TODO: Find order_ids that changed between version 0 and current
 
-# Your code here
+# 1. Read version 0 and the current version
+df_v0 = spark.sql(f"SELECT * FROM {CATALOG}.{SCHEMA}.tt_ex5_orders VERSION AS OF 0")
+df_curr = spark.table(f"{CATALOG}.{SCHEMA}.tt_ex5_orders")
 
+# 2. Find rows in v0 that were deleted or modified, and rows in current that were added or modified
+removed_or_modified = df_v0.subtract(df_curr).select("order_id")
+added_or_modified = df_curr.subtract(df_v0).select("order_id")
+
+# 3. Combine and deduplicate the changed order_ids
+changes_df = removed_or_modified.union(added_or_modified).distinct()
+
+# 4. Write the result to tt_ex5_changes
+changes_df.write.mode("overwrite").saveAsTable(f"{CATALOG}.{SCHEMA}.tt_ex5_changes")
+
+#spark.sql(f"""
+#    CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex5_changes AS
+#    WITH v0_data AS (SELECT * FROM {CATALOG}.{SCHEMA}.tt_ex5_orders VERSION AS OF 0),
+#         current_data AS (SELECT * FROM {CATALOG}.{SCHEMA}.tt_ex5_orders),
+#         in_v0_not_current AS (SELECT * FROM v0_data EXCEPT SELECT * FROM current_data),
+#         in_current_not_v0 AS (SELECT * FROM current_data EXCEPT SELECT * FROM v0_data)
+#    SELECT DISTINCT order_id FROM (
+#        SELECT order_id FROM in_v0_not_current
+#        UNION
+#        SELECT order_id FROM in_current_not_v0
+#    )
+#""")
+
+# Alternative: FULL OUTER JOIN approach
+# spark.sql(f"""
+#     CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex5_changes AS
+#     SELECT COALESCE(v0.order_id, cur.order_id) AS order_id
+#     FROM (SELECT * FROM {CATALOG}.{SCHEMA}.tt_ex5_orders VERSION AS OF 0) v0
+#     FULL OUTER JOIN {CATALOG}.{SCHEMA}.tt_ex5_orders cur
+#       ON v0.order_id = cur.order_id
+#     WHERE v0.order_id IS NULL OR cur.order_id IS NULL
+#        OR NOT (v0.customer_id <=> cur.customer_id) OR NOT (v0.product_id <=> cur.product_id) OR NOT (v0.amount <=> cur.amount) OR NOT (v0.status <=> cur.status) OR NOT (v0.order_date <=> cur.order_date) OR NOT (v0.updated_at <=> cur.updated_at)
+# """)
 
 # COMMAND ----------
 
@@ -312,16 +397,63 @@ print("Exercise 5 passed!")
 
 # COMMAND ----------
 
+# DBTITLE 1,Exercise 6: Audit Trail
 # EXERCISE_KEY: tt_ex6
 # TODO: Find the version that introduced the order with amount > 1000, then fill in the values below
+from functools import reduce
+from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
 
-bad_version = 0        # Replace: the version number that introduced the fraudulent order
-bad_order_id = ""      # Replace: the order_id of the fraudulent order
+CATALOG = "db_code"
+SCHEMA = "time_travel"
+BASE_SCHEMA = "delta_lake"
 
-spark.sql(f"""
-    CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex6_audit AS
-    SELECT CAST({bad_version} AS INT) AS bad_version, '{bad_order_id}' AS bad_order_id
-""")
+df = []
+_ts = spark.sql(f"DESCRIBE HISTORY {CATALOG}.{SCHEMA}.tt_ex6_orders").filter("operation in ('WRITE', 'UPDATE')").select("version")
+for row in _ts.collect():
+    version_num = int(row[0])
+    _dt = (
+    spark.read
+    .option("versionAsOf", version_num)
+    .table(f"`{CATALOG}`.`{SCHEMA}`.tt_ex6_orders")
+    .filter(F.col("amount") > 1000)
+    .select(F.lit(version_num).alias("version"), "order_id")
+    )
+    df.append(_dt)
+
+if df:
+    df = reduce(DataFrame.unionByName, df)
+    first_row = df.orderBy("version").first()
+    bad_version = first_row["version"]
+    bad_order_id = first_row["order_id"]
+
+    spark.sql(f"""
+        CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex6_audit AS
+        SELECT CAST({bad_version} AS INT) AS bad_version, '{bad_order_id}' AS bad_order_id
+    """)
+
+
+#bad_order_id = spark.sql(f"""
+#    SELECT order_id FROM {CATALOG}.{SCHEMA}.tt_ex6_orders WHERE amount > 1000
+#""").collect()[0][0]
+#
+## Step 2: Check each version to find when it first appeared
+#num_versions = spark.sql(f"DESCRIBE HISTORY {CATALOG}.{SCHEMA}.tt_ex6_orders").count()
+#bad_version = None
+#for v in range(num_versions):
+#    count = spark.sql(f"""
+#        SELECT COUNT(*) FROM {CATALOG}.{SCHEMA}.tt_ex6_orders VERSION AS OF {v}
+#        WHERE order_id = '{bad_order_id}'
+#    """).collect()[0][0]
+#    if count > 0:
+#        bad_version = v
+#        break
+#
+## Step 3: Save result
+#spark.sql(f"""
+#    CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex6_audit AS
+#    SELECT CAST({bad_version} AS INT) AS bad_version, '{bad_order_id}' AS bad_order_id
+#""")
 
 # COMMAND ----------
 
@@ -367,9 +499,30 @@ print("Exercise 6 passed!")
 
 # EXERCISE_KEY: tt_ex7
 # TODO: Use MERGE with time travel to selectively undo the bad update
+from delta.tables import DeltaTable
 
-# Your code here
+CATALOG = "db_code"
+SCHEMA = "time_travel"
 
+target_table = DeltaTable.forName(spark, f"{CATALOG}.{SCHEMA}.tt_ex7_orders")
+
+correct = spark.sql(f"SELECT * FROM {CATALOG}.{SCHEMA}.tt_ex7_orders VERSION AS OF 0")
+
+target_table.alias("target") \
+    .merge(
+        correct.alias("updates"),
+        "target.order_id == updates.order_id"
+    ) \
+    .whenMatchedUpdate(condition="target.status='cancelled' AND target.amount < 100", set={"status": "updates.status"}) \
+    .execute()
+
+
+#spark.sql(f"""
+#    MERGE INTO {CATALOG}.{SCHEMA}.tt_ex7_orders t
+#    USING (SELECT * FROM {CATALOG}.{SCHEMA}.tt_ex7_orders VERSION AS OF 0) v0
+#    ON t.order_id = v0.order_id
+#    WHEN MATCHED AND t.status = 'cancelled' AND t.amount < 100 THEN UPDATE SET *
+#""")
 
 # COMMAND ----------
 
@@ -423,9 +576,23 @@ print("Exercise 7 passed!")
 
 # EXERCISE_KEY: tt_ex8
 # TODO: Create the revenue report from the INSERT version (TT_EX8_INSERT_V)
+_hist8 = spark.sql(f"DESCRIBE HISTORY {CATALOG}.{SCHEMA}.tt_ex8_orders").orderBy("version").collect()
+TT_EX8_INSERT_V = next(r.version for r in _hist8 if r.operation == 'WRITE')
 
-# Your code here
+spark.sql(f"""
+    CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex8_report AS
+    SELECT
+        COUNT(*) AS order_count,
+        SUM(amount) AS total_amount
+    FROM
+        {CATALOG}.{SCHEMA}.tt_ex8_orders VERSION AS OF {TT_EX8_INSERT_V}
+""")
 
+#spark.sql(f"""
+#    CREATE OR REPLACE TABLE {CATALOG}.{SCHEMA}.tt_ex8_report AS
+#    SELECT COUNT(*) AS order_count, SUM(amount) AS total_amount
+#    FROM {CATALOG}.{SCHEMA}.tt_ex8_orders VERSION AS OF {TT_EX8_INSERT_V}
+#""")
 
 # COMMAND ----------
 
